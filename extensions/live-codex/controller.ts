@@ -93,6 +93,7 @@ export interface LiveSessionCallbacks {
   onHandoffRequest(): Promise<VoiceLockHandoffResponse>;
   onTerminal(error?: Error): void;
   onDisconnected?(): void;
+  onSpokenTurn?(role: "user" | "assistant", text: string, onSaved?: () => void): void;
 }
 
 export interface LiveTransport {
@@ -222,6 +223,7 @@ export class LiveSession {
   #stopMode: LiveStopMode = "handoff";
   readonly #activities = new ActivityTracker();
   readonly #seenDelegationIds = new Set<string>();
+  readonly #seenTurns = new Set<string>();
   #outputActive = false;
   readonly #outputActivity: OutputActivityLatch;
   #muted = false;
@@ -338,6 +340,7 @@ export class LiveSession {
   async #connectTransport(): Promise<void> {
     // Resume history goes in the instructions: appended context makes the
     // model speak, often replaying earlier assistant lines.
+    this.#seenTurns.clear();
     this.#inputTranscript = this.#outputTranscript = "";
     this.#inputContinuationDeadline = undefined;
     this.#foregroundCancellationPending = false;
@@ -746,11 +749,21 @@ export class LiveSession {
         this.#callbacks.onAgentTranscript(this.#outputTranscript.trim(), false, startsNew);
         break;
       }
-      case "turn.done":
-        if (event.turn.role === "user") {
-          const transcript = event.turn.transcript || this.#inputTranscript;
+      case "turn.done": {
+        const { role, id } = event.turn;
+        if (id) {
+          const key = role + ":" + id;
+          if (this.#seenTurns.has(key)) return;
+          this.#seenTurns.add(key);
+        }
+        const transcript = event.turn.transcript ||
+          (role === "user" ? this.#inputTranscript : this.#outputTranscript);
+        if (transcript.trim()) {
+          const onSaved = this.#memory.remember(role, transcript);
+          this.#callbacks.onSpokenTurn?.(role, transcript, onSaved);
+        }
+        if (role === "user") {
           if (transcript.trim()) this.#awaitSpeech = false;
-          this.#memory.remember("user", transcript);
           this.#handleConfirmationTranscript(transcript);
           this.#backgroundCancelUntil = /^(?:please )?(?:stop|cancel|abort) (?:the |my |this |that )?(?:background (?:job|activity|task)|subagent)\b/i.test(transcript.trim())
             ? this.#now() + 5_000 : 0;
@@ -766,14 +779,13 @@ export class LiveSession {
           this.#inputContinuationDeadline = undefined;
           this.#callbacks.onUserTranscript(transcript.trim(), true, false);
         } else {
-          const transcript = event.turn.transcript || this.#outputTranscript;
-          this.#memory.remember("assistant", transcript);
           this.#outputTranscript = "";
           this.#outputTurnComplete = true;
           this.#foregroundCancellationPending = false;
           this.#callbacks.onAgentTranscript(transcript.trim(), true, false);
         }
         break;
+      }
       case "delegation.created": {
         // Never execute a replay or a suggestion from the seed before speech.
         if (this.#awaitSpeech) {

@@ -24,7 +24,8 @@ import {
   loadDroppedImages,
 } from "./image-attachments.ts";
 import { LiveMemory } from "./live-memory.ts";
-import { chooseMemory, memoryCommand } from "./memory-ui.ts";
+import { chooseMemory, memoryCommand, transcriptCommand } from "./memory-ui.ts";
+import { LiveTranscript } from "./transcript.ts";
 import {
   RELAY_SOCKET_DISPLAY_PATH,
   requestVoiceRelayHandoff,
@@ -186,7 +187,8 @@ type EditorFactory = (
 class LiveExtensionRuntime {
   readonly #pi: ExtensionAPI;
   #session: LiveSession | undefined;
-  readonly #memory = new LiveMemory();
+  #memory = new LiveMemory();
+  #transcript?: LiveTranscript;
   #starting = false;
   #generation = 0;
   #voiceLock: VoiceLock | undefined;
@@ -201,15 +203,32 @@ class LiveExtensionRuntime {
     this.#pi = pi;
   }
 
+  beforeTree(context: ExtensionContext) {
+    // Pi changes the active leaf before session_tree listeners run. A late
+    // transport event in that gap must not be recorded on the new branch.
+    if (this.#starting || (this.#session && this.#memory.saveTranscript)) {
+      context.ui.notify("End voice with Esc before changing branches.", "warning");
+      return { cancel: true };
+    }
+  }
+
   async leaveBranch() {
     this.#generation++;
+    this.#transcript?.close();
+    this.#transcript = undefined;
+    // A pending consent dialog must not configure a different branch.
+    this.#memory = new LiveMemory();
     await this.stop("shutdown");
-    this.#memory.reset();
   }
 
   async configure(context: ExtensionContext, args: string) {
     if (this.#session || this.#starting) return context.ui.notify("End voice before changing its memory.", "warning");
     await memoryCommand(this.#memory, context, args);
+  }
+
+  configureTranscript(context: ExtensionContext, args: string): void {
+    if (this.#session || this.#starting) return context.ui.notify("End voice before changing its transcript setting.", "warning");
+    transcriptCommand(this.#memory, context, args);
   }
 
   async toggle(
@@ -243,6 +262,10 @@ class LiveExtensionRuntime {
     try {
       if (!await chooseMemory(this.#memory, context)) return;
       if (generation !== this.#generation) return;
+      if (this.#memory.saveTranscript && !this.#transcript) {
+        this.#transcript = LiveTranscript.open(context, this.#pi);
+        if (!this.#transcript) return;
+      }
       await this.#start(context, voice, parsedTranscriptLimit, generation);
     } finally {
       this.#starting = false;
@@ -336,6 +359,11 @@ class LiveExtensionRuntime {
         voice,
         memory: this.#memory,
         callbacks: {
+          onSpokenTurn: (role, text, onSaved) => {
+            if (this.#session === session && this.#memory.saveTranscript) {
+              this.#transcript?.record(role, text, onSaved);
+            }
+          },
           onDisconnected: () => {
             if (this.#session !== session) return;
             this.#voiceLock?.release();
@@ -373,6 +401,7 @@ class LiveExtensionRuntime {
           context.ui.theme,
           {
             transcriptLimit: parsedTranscriptLimit,
+            pendingTurns: this.#memory.saveTranscript ? () => this.#transcript?.pending ?? 0 : undefined,
             onStop: () => void this.stop(),
             onToggleMute: () => activeSession.toggleMute(),
             onResume: () => void this.#resume(activeSession),
@@ -523,6 +552,7 @@ class LiveExtensionRuntime {
   }
 
   handleAgentSettled(): void {
+    this.#transcript?.flush();
     this.#session?.handleAgentSettled();
   }
 
@@ -590,6 +620,7 @@ class LiveExtensionRuntime {
 
   #finish(session: LiveSession, error?: Error): void {
     if (this.#session !== session) return;
+    this.#transcript?.flush();
     const pendingTypedNote = session.takePendingTypedNote();
     this.#session = undefined;
     this.#reset(error, pendingTypedNote);
@@ -647,6 +678,17 @@ export default function piLiveCodex(pi: ExtensionAPI): void {
     },
     handler: (args, context) => runtime.configure(context, args),
   });
+  pi.registerCommand("live-transcript", {
+    description: "[status|on|off] — save both sides of voice calls as Pi chat",
+    getArgumentCompletions: (prefix) => {
+      const matches = ["status", "on", "off"]
+        .filter((value) => value.startsWith(prefix.trimStart().toLowerCase()))
+        .map((value) => ({ value, label: value }));
+      return matches.length ? matches : null;
+    },
+    handler: async (args, context) => runtime.configureTranscript(context, args),
+  });
+  pi.on("session_before_tree", (_event, ctx) => runtime.beforeTree(ctx));
   pi.on("session_tree", () => runtime.leaveBranch());
 
   pi.registerCommand("live", {

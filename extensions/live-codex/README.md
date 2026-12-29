@@ -12,12 +12,14 @@ Requires Node 22.19+ and a microphone.
 /login openai-codex
 /live            start voice mode
 /live <voice>    start with a voice
+/live-transcript [status|on|off]  save spoken turns in Pi chat
+/live-memory [preview|on|off|note|forget]  share recent chat with voice
 /live-relay      share this machine's audio over SSH (start, stop, status)
 ```
 
 | Key | Action |
 | --- | --- |
-| `Ctrl+L` | Toggle live mode |
+| `Ctrl+L` | Toggle live mode if not reserved by Pi (otherwise use `/live`) |
 | `Esc` | End voice mode |
 | `Space` (empty editor) | Mute or resume |
 | Type or paste, then `Enter` | Share text with voice without starting work |
@@ -29,6 +31,19 @@ Drop image files into the session to attach them to the next backend request. Vo
 Requests made while one is running are queued, with status updates and cancellation. Voice also tracks background work such as subagents, can cancel it, and can answer confirmation requests from other extensions.
 
 Only one Pi session owns the microphone at a time. Starting voice in another session asks to move it, then pauses the first; it keeps its transcript and drafts, and its work keeps running. Resuming restores the conversation and any results that arrived while paused, and voice stays quiet until you speak.
+
+## Continuing a conversation across voice and text
+
+On the first `/live`, choose **Both** for two-way continuity, either direction alone, or neither. Esc cancels before connecting. You can also set each direction outside a call. Choices last until reload, session replacement or tree navigation.
+
+- **Voice → Pi** (`/live-transcript on`): each nonblank finalized utterance from you and the assistant becomes an ordinary Pi user or assistant turn. After Esc, type a follow-up or resume the session later. This saves the full transcript text, not audio, partial captions, typed reference notes or a summary. The editor's `--live-transcript-limit` doesn't truncate chat history. Normal Pi compaction still applies; `--no-session` is temporary.
+- **Pi → voice** (`/live-memory on`): each connection shares excerpts from this branch, including saved speech, summaries and any pin. `/live-memory preview` shows a snapshot. The 12,000-character seed includes up to 24 chat messages and 40 spoken turns; pending work updates can also use that budget. Unsaved spoken turns and pins live only in memory. `/live-memory forget` clears that cache and pin, not Pi history.
+
+**Privacy:** Saved speech is verbatim, including sensitive text. It has the same visibility as typed chat to models, extensions, exports and shares. `/live-transcript off` stops saving future calls; `/live-memory off` stops sharing prior context with voice. Neither erases chat or changes normal task delegation.
+
+Recording a turn doesn't submit a prompt, run slash commands or repeat work. During a coding run, speech waits in memory until the next typed prompt is delivered or the run settles, even if you press Esc. Let it finish saving before quitting. End voice before switching branches. Unfinished captions and still-buffered speech can be lost on a crash.
+
+Native transcript support uses a compatibility adapter for Pi 1.10–1.12, not a public extension API. On opt-in it briefly wraps `AgentSession.getContextUsage` during a single synchronous call to identify the session, then restores it. It uses Pi's session manager, context refresh and internal UI events, without patching Pi files. If unavailable, use `/live-transcript off` to continue without saving.
 
 ## Over SSH
 

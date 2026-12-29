@@ -324,7 +324,7 @@ export class LiveVisualizer extends CustomEditor {
     ].filter(Boolean).join(" · ");
     const workLabel = work ? ` · ${work}` : "";
     const pendingUpdatesLabel = this.#pendingUpdates ? " · updates waiting" : "";
-    const spaceAction = this.#phase === "paused" ? "resume" : "mute";
+    const spaceAction = this.#phase === "paused" ? "resume" : this.#phase === "muted" ? "unmute" : "mute";
     const fullLabel = ` ${icon} ${this.#phase}${pendingUpdatesLabel}${workLabel} · space ${spaceAction} · esc end `;
     const shortLabel = ` ${icon} ${this.#phase}${pendingUpdatesLabel}${workLabel} `;
     const label =

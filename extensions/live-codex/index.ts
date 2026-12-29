@@ -23,6 +23,8 @@ import {
   isDroppedFilePaste,
   loadDroppedImages,
 } from "./image-attachments.ts";
+import { LiveMemory } from "./live-memory.ts";
+import { chooseMemory, memoryCommand } from "./memory-ui.ts";
 import {
   RELAY_SOCKET_DISPLAY_PATH,
   requestVoiceRelayHandoff,
@@ -184,6 +186,9 @@ type EditorFactory = (
 class LiveExtensionRuntime {
   readonly #pi: ExtensionAPI;
   #session: LiveSession | undefined;
+  readonly #memory = new LiveMemory();
+  #starting = false;
+  #generation = 0;
   #voiceLock: VoiceLock | undefined;
   #context: ExtensionContext | undefined;
   #visualizer: LiveVisualizer | undefined;
@@ -194,6 +199,17 @@ class LiveExtensionRuntime {
 
   constructor(pi: ExtensionAPI) {
     this.#pi = pi;
+  }
+
+  async leaveBranch() {
+    this.#generation++;
+    await this.stop("shutdown");
+    this.#memory.reset();
+  }
+
+  async configure(context: ExtensionContext, args: string) {
+    if (this.#session || this.#starting) return context.ui.notify("End voice before changing its memory.", "warning");
+    await memoryCommand(this.#memory, context, args);
   }
 
   async toggle(
@@ -221,6 +237,24 @@ class LiveExtensionRuntime {
       return;
     }
 
+    if (this.#starting) return;
+    this.#starting = true;
+    const generation = this.#generation;
+    try {
+      if (!await chooseMemory(this.#memory, context)) return;
+      if (generation !== this.#generation) return;
+      await this.#start(context, voice, parsedTranscriptLimit, generation);
+    } finally {
+      this.#starting = false;
+    }
+  }
+
+  async #start(
+    context: ExtensionContext,
+    voice: string,
+    parsedTranscriptLimit: number,
+    generation: number,
+  ): Promise<void> {
     if (this.#voiceLock) {
       try {
         this.#voiceLock.release();
@@ -279,6 +313,7 @@ class LiveExtensionRuntime {
         }
         voiceLock = await acquireVoiceLock(sessionId);
       }
+      if (generation !== this.#generation) { voiceLock.release(); return; }
       this.#voiceLock = voiceLock;
     } catch (error) {
       context.ui.notify(
@@ -299,7 +334,14 @@ class LiveExtensionRuntime {
         pi: this.#pi,
         context,
         voice,
+        memory: this.#memory,
         callbacks: {
+          onDisconnected: () => {
+            if (this.#session !== session) return;
+            this.#voiceLock?.release();
+            this.#voiceLock = undefined;
+            context.ui.notify("Voice disconnected. Work continues. Space reconnects; Esc ends voice.", "warning");
+          },
           onPhase: (phase) => this.#visualizer?.setPhase(phase),
           onInputLevel: (level) => this.#visualizer?.setInputLevel(level),
           onUserTranscript: (text, finalized, startsNew) =>
@@ -595,6 +637,18 @@ export default function piLiveCodex(pi: ExtensionAPI): void {
     default: String(DEFAULT_TRANSCRIPT_LIMIT),
   });
 
+  pi.registerCommand("live-memory", {
+    description: "[preview|on|off|note|forget] — recent branch and spoken context for /live",
+    getArgumentCompletions: (prefix) => {
+      const matches = ["preview", "on", "off", "note", "forget"]
+        .filter((value) => value.startsWith(prefix.trimStart().toLowerCase()))
+        .map((value) => ({ value, label: value }));
+      return matches.length ? matches : null;
+    },
+    handler: (args, context) => runtime.configure(context, args),
+  });
+  pi.on("session_tree", () => runtime.leaveBranch());
+
   pi.registerCommand("live", {
     description: "[voice] — Start or stop gpt-live-1-codex voice mode (default: sol)",
     getArgumentCompletions: completeVoices,
@@ -671,7 +725,7 @@ export default function piLiveCodex(pi: ExtensionAPI): void {
     unsubscribeConfirmationCancelled();
     unsubscribeAsyncStarted();
     unsubscribeAsyncCompleted();
-    await runtime.stop("shutdown");
+    await runtime.leaveBranch();
     await relay.stop();
   });
 }

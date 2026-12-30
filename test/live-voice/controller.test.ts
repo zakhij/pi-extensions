@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import type {
+  BoundaryResult,
   ExtensionAPI,
   ExtensionContext,
+  SessionBoundaryDraft,
 } from "@earendil-works/pi-coding-agent";
 import {
   BACKGROUND_ACTIVITY_CANCEL_EVENT,
@@ -213,6 +216,7 @@ function createHarness(
     : [connectPromise ?? Promise.resolve()];
   const pi = {
     events: bus,
+    on: () => () => {},
     sendMessage: (message: unknown) => sentToAgent.push(message),
     appendEntry: () => {},
   } as unknown as ExtensionAPI;
@@ -295,6 +299,196 @@ async function activateVoiceDelegation(
   await flush();
   harness.sentToAgent.length = 0;
 }
+
+async function deliverVoiceRequest(h: Harness, id = "original"): Promise<string> {
+  const transport = h.transport();
+  const start = transport.sent.length;
+  transport.speak("Run the checks");
+  transport.emit(delegation(id, "Run the checks"));
+  await flush();
+  h.setIdle(false);
+  const request = h.sentToAgent.at(-1);
+  assert.ok(request && typeof request === "object");
+  h.session.handleAgentMessage({ role: "custom", timestamp: Date.now(), ...request } as AgentMessage);
+  await flush();
+  const prefix = transport.sent.slice(start)
+    .filter((message) => "channel" in message && message.channel === "commentary")
+    .map(contextText).join("\n").match(/\[\[live:steer [^\s\]]+\]\]/)?.[0];
+  assert.ok(prefix, "expected a silent steering control for the delivered request");
+  return prefix;
+}
+
+function completedBoundary(h: Harness, entries: SessionBoundaryDraft[] = []): BoundaryResult | undefined {
+  return h.session.handleAgentBoundary({
+    entries, outcome: "completed",
+    context: { pendingMessages: [], contextEntries: [], contextMessages: [], llmMessages: [], canContinue: true },
+  });
+}
+
+async function settleVoiceRequest(h: Harness, aborted = false): Promise<void> {
+  h.setIdle(true);
+  h.session.handleAgentSettled(aborted);
+  await flush();
+}
+
+test("Codex steering drains once in order without claiming notes or reordering follow-ups", async () => {
+  const h = createHarness();
+  await h.session.start();
+  const prefix = await deliverVoiceRequest(h);
+  const transport = h.transport();
+  transport.speak("Review the docs");
+  transport.emit(delegation("first", "Review the docs"));
+  await flush();
+  assert.ok(transport.sent.some((m) => m.type === "delegation.context.append" &&
+    m.delegation_item_id === "first" && m.channel === "commentary" && contextText(m).includes("queued")));
+  h.session.stageTypedNote("reference for later");
+  transport.speak("Only run unit tests");
+  transport.emit(delegation("update", `${prefix} Only run unit tests`));
+  transport.emit(delegation("update", `${prefix} Only run unit tests`));
+  await flush();
+  transport.speak("Skip slow tests");
+  transport.emit(delegation("more", `${prefix} Skip slow tests`));
+  await flush();
+  assert.equal(h.sentToAgent.length, 1);
+
+  const earlier = { type: "custom", customType: "other-extension" } as const;
+  const result = completedBoundary(h, [earlier]);
+  assert.ok(result?.entries);
+  assert.equal(result.continue, true);
+  assert.deepEqual(result.entries[0], earlier);
+  const ids = result.entries.slice(1).map((entry) => {
+    assert.equal(entry.type, "custom_message");
+    return (entry.details as { updateId: string }).updateId;
+  });
+  assert.deepEqual(ids, ["update", "more"]);
+  assert.doesNotMatch(JSON.stringify(result.entries), /reference for later|Only run unit tests|Skip slow tests|\[\[live:steer/);
+  assert.equal(completedBoundary(h), undefined);
+
+  transport.speak("Check the examples");
+  transport.emit(delegation("second", "Check the examples"));
+  await flush();
+  h.session.handleAgentMessage({
+    role: "assistant", stopReason: "stop", content: [{ type: "text", text: "Unit tests passed" }],
+  } as AgentMessage);
+  await settleVoiceRequest(h);
+  assert.ok(transport.sent.some((message) => message.type === "delegation.context.append" &&
+    message.delegation_item_id === "original" && contextText(message).includes("Unit tests passed")));
+  assert.equal(h.sentToAgent.length, 2);
+  await settleVoiceRequest(h);
+  assert.deepEqual(h.sentToAgent.slice(1).map((message) => (message as { content: unknown }).content), [
+    [{ type: "text", text: "Review the docs" }],
+    [{ type: "text", text: "Check the examples" }, { type: "text", text: "reference for later" }],
+  ]);
+  await h.session.stop();
+});
+
+test("separate partial-only utterances can each correct a task; the same speech cannot be replayed", async () => {
+  let now = 10;
+  const h = createHarness(undefined, () => now);
+  await h.session.start();
+  const prefix = await deliverVoiceRequest(h);
+  for (const id of ["one", "two"]) {
+    h.transport().emit({ type: "input_transcript.added", item: { text: id } });
+    h.transport().emit(delegation(id, `${prefix} Update ${id}`));
+    h.transport().emit(delegation(id + "-replay", `${prefix} Do not repeat`));
+    now += 2_000;
+  }
+  assert.equal(completedBoundary(h)?.entries?.length, 2);
+  await h.session.stop();
+});
+
+test("Codex rejects unsolicited, invalid and confirmation-time steering without queueing work", async () => {
+  const h = createHarness();
+  await h.session.start();
+  const prefix = await deliverVoiceRequest(h);
+  const transport = h.transport();
+  transport.emit(delegation("unsolicited", `${prefix} No new speech`));
+  await flush();
+  for (const [id, control] of [
+    ["unknown", "[[live:steer unknown]] Retry"],
+    ["malformed", "[[live:steer]] Retry"],
+    ["empty", prefix],
+    ["nested", `${prefix} [[live:status]]`],
+  ]) {
+    transport.speak("Retry");
+    transport.emit(delegation(id, control));
+    await flush();
+  }
+  assert.equal(completedBoundary(h), undefined);
+  h.session.handleConfirmationRequested(confirmationRequest());
+  transport.speak("Change the scope");
+  transport.emit(delegation("blocked", `${prefix} Change the scope`));
+  transport.speak("Deny.");
+  await flush();
+  assert.equal(completedBoundary(h), undefined);
+  await settleVoiceRequest(h);
+  assert.equal(h.sentToAgent.length, 1);
+  await h.session.stop();
+});
+
+test("spoken cancellation discards pending steering and an assistant turn cannot revive it", async () => {
+  const h = createHarness();
+  await h.session.start();
+  const prefix = await deliverVoiceRequest(h);
+  const transport = h.transport();
+  transport.speak("Skip lint");
+  transport.emit(delegation("pending", `${prefix} Skip lint`));
+  await flush();
+  transport.speak("Cancel the current task");
+  assert.equal(h.aborts(), 1);
+  transport.emit({ type: "turn.done", turn: { role: "assistant", transcript: "Stopping" } });
+  transport.speak("Use a smaller fixture");
+  transport.emit(delegation("late", `${prefix} Use a smaller fixture`));
+  await flush();
+  assert.equal(completedBoundary(h), undefined);
+  await settleVoiceRequest(h, true);
+  assert.equal(h.sentToAgent.length, 1);
+  await h.session.stop();
+});
+
+test("aborting before a boundary invalidates steering immediately and for the next Codex task", async () => {
+  const h = createHarness();
+  await h.session.start();
+  const prefix = await deliverVoiceRequest(h);
+  h.transport().speak("Skip lint");
+  h.transport().emit(delegation("pending", `${prefix} Skip lint`));
+  await flush();
+  h.setIdle(true);
+  h.session.handleAgentSettled(true);
+  assert.equal(completedBoundary(h), undefined);
+  await flush();
+  assert.notEqual(await deliverVoiceRequest(h, "next"), prefix);
+  h.transport().speak("Retry");
+  h.transport().emit(delegation("stale", `${prefix} Retry`));
+  await flush();
+  assert.equal(completedBoundary(h), undefined);
+  await settleVoiceRequest(h);
+  assert.equal(h.sentToAgent.length, 2);
+  await h.session.stop();
+});
+
+test("unrelated Pi work and background activity alone are not Codex steering targets", async () => {
+  const h = createHarness();
+  await h.session.start();
+  h.setIdle(false);
+  h.transport().speak("Retry");
+  h.transport().emit(delegation("busy", "[[live:steer unknown]] Retry"));
+  await flush();
+  assert.equal(completedBoundary(h), undefined);
+  await settleVoiceRequest(h);
+  assert.equal(h.sentToAgent.length, 0);
+
+  const prefix = await deliverVoiceRequest(h);
+  h.session.handleToolCallStarted("tool-call");
+  h.session.handleBackgroundActivityStarted(started());
+  await settleVoiceRequest(h);
+  h.transport().speak("Skip lint");
+  h.transport().emit(delegation("background", `${prefix} Skip lint`));
+  await flush();
+  assert.equal(completedBoundary(h), undefined);
+  assert.equal(h.sentToAgent.length, 1);
+  await h.session.stop();
+});
 
 test("keeps the voice phase independent while delegated work is active", async () => {
   const harness = createHarness();

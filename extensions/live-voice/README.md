@@ -49,7 +49,15 @@ Shared text appears in the live transcript and reaches voice immediately as sile
 
 Drop image files into the session to attach them to the next backend request. Voice receives the filenames, not the image contents; it can discuss the images after the backend returns its findings. Dropping images does not start work. Clipboard image paste is not supported by the live editor.
 
-Requests made while one is running are queued, with status updates and cancellation. Voice also tracks background work such as subagents, can cancel it, and can answer confirmation requests from other extensions.
+With Codex, the voice model answers conversation directly, sends corrections to the current voice task (“use staging instead”), and queues independent requests in order (“also review the docs”). A correction reaches Pi after the current tool batch or just before the task finishes. It cannot interrupt a command or redirect a background worker. A stale correction does not start a new task. Shared text and images stay attached to the next new request, not a correction. Other providers keep their usual request queue. You can still ask for status, cancel work, and answer confirmations.
+
+The footer counts different things:
+
+- **Unsaved turns** are finalized utterances from either speaker waiting to enter Pi chat when transcript saving is on. They never start work.
+- **Tasks running** counts requests in progress, including those with background work still running. Multiple workers on one request count once.
+- **Requests queued** are new tasks waiting for Pi to be idle and the previous foreground request to finish. Background work alone doesn't block the next request.
+
+One spoken request can count as both a turn and a task. Pi logs queued request text as extension data even with transcript saving off. That log isn't a restartable queue. Esc discards requests and corrections not yet handed to Pi, but doesn't cancel dispatched work or discard buffered transcript turns.
 
 Only one Pi session owns the microphone at a time. Starting voice in another session asks to move it, then pauses the first; it keeps its transcript and drafts, and its work keeps running. Resuming keeps voice quiet until you speak. Pending work updates are separate from the history setting below.
 

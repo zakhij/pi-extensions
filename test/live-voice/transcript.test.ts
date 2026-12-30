@@ -216,6 +216,131 @@ test("speech during a tool call waits for the coding run, never splitting or ste
   });
 });
 
+async function openVoiceCall(session: AgentSession, pi: ExtensionAPI, writer: LiveTranscript, memory: LiveMemory) {
+  let link!: LiveTransportOptions;
+  let prefix = "";
+  const call = new LiveSession({
+    pi, context: session.extensionRunner.createContext(), memory, transcript: writer,
+    callbacks: {
+      onPhase() {}, onInputLevel() {}, onUserTranscript() {}, onAgentTranscript() {},
+      onAttachmentsChanged() {}, onWorkStatus() {}, onPendingUpdatesChanged() {},
+      onHandoffRequest: async () => ({ accepted: true }), onTerminal() {},
+    },
+    createTransport(options) {
+      link = options;
+      return {
+        async connect() {}, async close() {}, setMuted() {},
+        async send(message) {
+          if (message.type === "session.context.append") {
+            prefix = message.content[0]?.text.match(/\[\[live:steer [^\]]+\]\]/)?.[0] ?? prefix;
+          }
+        },
+      };
+    },
+  });
+  pi.on("message_end", ({ message }) => call.handleAgentMessage(message));
+  const settled = new Promise<void>((resolve) => {
+    pi.on("agent_settled", ({ aborted }) => {
+      writer.flush();
+      call.handleAgentSettled(aborted);
+      resolve();
+    });
+  });
+  await call.start();
+  const emit = link.callbacks.onEvent;
+  function speak(id: string, transcript: string, request: string) {
+    emit({ type: "turn.done", turn: { role: "user", id, transcript } });
+    emit({ type: "delegation.created", item: {
+      type: "delegation", target: "client", id, content: [{ type: "input_text", text: request }],
+    } });
+  }
+  return { call, speak, settled, prefix: () => prefix };
+}
+
+test("only targeted updates, not the transcript, reach the next Pi step and pre-settlement continuation", async () => {
+  await withPi(async ({ session, pi, faux, writer, memory }) => {
+    const { call, speak, prefix, settled } = await openVoiceCall(session, pi, writer, memory);
+    pi.registerTool({
+      name: "offline_step", label: "Test", description: "Offline step", parameters: Type.Object({}),
+      async execute() {
+        speak("update", "Actually, only the unit tests", `${prefix()} Limit to unit tests`);
+        return { content: [{ type: "text", text: "ok" }], details: {} };
+      },
+    });
+    pi.setActiveTools(["offline_step"]);
+    pi.on("agent_end", () => {
+      if (faux.state.callCount === 2) speak("late", "And skip lint", `${prefix()} Omit lint`);
+    });
+    const seen: Message[][] = [];
+    faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("offline_step", {}), { stopReason: "toolUse" }),
+      (ctx) => {
+        seen.push(ctx.messages.slice());
+        return fauxAssistantMessage("First answer.");
+      },
+      (ctx) => {
+        seen.push(ctx.messages.slice());
+        return fauxAssistantMessage("Revised answer.");
+      },
+    ]);
+    speak("task", "Check this", "Run checks");
+    await settled;
+    await call.stop();
+    assert.ok(prefix());
+    assert.equal(faux.state.callCount, 3);
+    assert.deepEqual(seen[0]!.slice(-3).map((m) => m.role), ["assistant", "toolResult", "user"]);
+    assert.match(text(seen[0]!.at(-1)!), /Limit to unit tests/);
+    assert.match(text(seen[1]!.at(-1)!), /Omit lint/);
+    assert.doesNotMatch(seen[1]!.map(text).join("\n"), /Actually, only the unit tests|And skip lint/);
+    assert.equal(writer.pending, 0);
+    const saved = SessionManager.open(session.sessionManager.getSessionFile()!).buildSessionProjection();
+    const spoken = saved.messages.flatMap((m) => m.role === "user" && "liveVoice" in m ? [text(m)] : []);
+    assert.deepEqual(spoken, ["Check this", "Actually, only the unit tests", "And skip lint"]);
+  });
+});
+
+for (const mode of ["native follow-up", "abort during settlement"] as const) {
+  test(`an undelivered voice update never reaches other work: ${mode}`, async () => {
+    await withPi(async ({ session, pi, faux, writer, memory }) => {
+      const { call, speak, prefix, settled } = await openVoiceCall(session, pi, writer, memory);
+      const next: string[] = [];
+      if (mode === "abort during settlement") {
+        pi.on("agent_end", () => {
+          if (faux.state.callCount !== 1) return;
+          speak("late", "Change the scope", `${prefix()} Private correction`);
+          // Pi commits the checkpoint but suppresses the continuation.
+          pi.on("agent_before_settle", (_, ctx) => ctx.abort());
+        });
+      }
+      faux.setResponses([
+        async () => {
+          if (mode === "native follow-up") {
+            speak("change", "Change the scope", `${prefix()} Private correction`);
+            await session.followUp("Unrelated work");
+          }
+          return fauxAssistantMessage("Original answer.");
+        },
+        (ctx) => {
+          next.push(...ctx.messages.map(text));
+          return fauxAssistantMessage("Other answer.");
+        },
+      ]);
+      speak("task", "Start", "Do the original work");
+      await settled;
+      await call.stop();
+      assert.ok(prefix());
+      if (mode === "abort during settlement") {
+        assert.equal(faux.state.callCount, 1);
+        await session.prompt("Unrelated work");
+      }
+      assert.equal(faux.state.callCount, 2);
+      assert.equal(next.at(-1), "Unrelated work");
+      assert.doesNotMatch(next.join("\n"), /Private correction/);
+      assert.doesNotMatch(JSON.stringify(session.sessionManager.getBranch()), /Private correction/);
+    });
+  });
+}
+
 test("a failed append retries without duplicating or normalizing identical utterances", async () => {
   await withPi(async ({ session, writer, memory }) => {
     const sm = session.sessionManager;

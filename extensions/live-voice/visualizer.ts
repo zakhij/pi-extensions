@@ -324,40 +324,44 @@ export class LiveVisualizer extends CustomEditor {
       paused: "dim",
       error: "error",
     };
-    const icon = staticIcons[this.#phase];
-    const workPending = this.#workStatus.active > 0 || this.#workStatus.queued > 0;
-    const work = [
-      workPending ? `${spinners[this.#frame % spinners.length]} working` : "",
-      this.#workStatus.active > 0 ? `${this.#workStatus.active} active` : "",
-      this.#workStatus.queued > 0 ? `${this.#workStatus.queued} queued` : "",
-      this.#workStatus.failed > 0 ? `${this.#workStatus.failed} failed` : "",
-    ].filter(Boolean).join(" · ");
-    const workLabel = work ? ` · ${work}` : "";
-    const pendingUpdatesLabel = this.#pendingUpdates ? " · updates waiting" : "";
-    const targetLabel = this.#options.targetLabel ? ` · ${this.#options.targetLabel}` : "";
-    const spaceAction = this.#phase === "paused" ? "resume" : this.#phase === "muted" ? "unmute" : "mute";
-    const chat = pending === undefined ? "" : pending ? ` · ${pending} awaiting chat` : " · saving to chat";
-    const fullLabel = ` ${icon} ${this.#phase}${targetLabel}${chat}${pendingUpdatesLabel}${workLabel} · space ${spaceAction} · esc end `;
-    const mediumLabel = ` ${icon} ${this.#phase}${chat}${pendingUpdatesLabel}${workLabel} · space ${spaceAction} · esc end `;
-    const shortWithTarget = ` ${icon} ${this.#phase}${targetLabel}${pendingUpdatesLabel}${workLabel} `;
-    const shortLabel = ` ${icon} ${this.#phase}${pendingUpdatesLabel}${workLabel} `;
-    const label =
-      innerWidth >= visibleWidth(fullLabel) + 1
-        ? fullLabel
-        : innerWidth >= visibleWidth(mediumLabel) + 1
-          ? mediumLabel
-          : innerWidth >= visibleWidth(shortWithTarget) + 1
-            ? shortWithTarget
-            : innerWidth >= visibleWidth(shortLabel) + 1
-              ? shortLabel
-              : "";
-    if (!label) {
+    const phase = ` ${staticIcons[this.#phase]} ${this.#phase} `;
+    let remaining = innerWidth - 1 - visibleWidth(phase);
+    if (remaining < 0) {
       return this.#colors.fg(
         "border",
         `└${"─".repeat(innerWidth)}${width > 1 ? "┘" : ""}`,
       );
     }
-    const remaining = Math.max(0, innerWidth - visibleWidth(label) - 1);
+
+    const { active, queued, failed } = this.#workStatus;
+    const spinner = spinners[this.#frame % spinners.length];
+    const spaceAction = this.#phase === "paused" ? "resume" : this.#phase === "muted" ? "unmute" : "mute";
+    const details = [
+      this.#pendingUpdates ? "updates waiting" : "",
+      pending ? `${pending} unsaved turn${pending === 1 ? "" : "s"}` : "",
+      active > 0 ? `${spinner} ${active} task${active === 1 ? "" : "s"} running` : "",
+      queued > 0 ? `${queued} request${queued === 1 ? "" : "s"} queued` : "",
+      failed > 0 ? `${failed} failed` : "",
+      pending === 0 ? "transcript on" : "",
+      `space ${spaceAction}`,
+      "esc end",
+    ];
+    let suffix = "";
+    for (const detail of details) {
+      if (!detail) continue;
+      const segment = `· ${detail} `;
+      const size = visibleWidth(segment);
+      if (size > remaining) continue;
+      suffix += segment;
+      remaining -= size;
+    }
+    const target = this.#options.targetLabel ? `· ${this.#options.targetLabel} ` : "";
+    const targetWidth = visibleWidth(target);
+    if (targetWidth <= remaining) {
+      suffix = target + suffix;
+      remaining -= targetWidth;
+    }
+    const label = phase + suffix;
     return (
       this.#colors.fg("border", "└─") +
       this.#colors.fg(

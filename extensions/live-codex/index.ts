@@ -551,9 +551,9 @@ class LiveExtensionRuntime {
     this.#session?.handleAgentMessage(message);
   }
 
-  handleAgentSettled(): void {
+  handleAgentSettled(aborted: boolean): void {
     this.#transcript?.flush();
-    this.#session?.handleAgentSettled();
+    this.#session?.handleAgentSettled(aborted);
   }
 
   handleToolCallStarted(toolCallId: string): void {
@@ -727,8 +727,8 @@ export default function piLiveCodex(pi: ExtensionAPI): void {
     runtime.handleAgentMessage(event.message);
   });
 
-  pi.on("agent_settled", () => {
-    runtime.handleAgentSettled();
+  pi.on("agent_settled", (event) => {
+    runtime.handleAgentSettled(event.aborted);
   });
 
   pi.on("tool_execution_start", (event) => {

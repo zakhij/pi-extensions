@@ -42,10 +42,10 @@ describe("Live visualizer", () => {
     visualizer.setAgentTranscript("waiting for idle", true);
     visualizer.setUserTranscript("not final");
     assert.deepEqual(transcriptRows(visualizer), ["You  typed note", "Agent  waiting for idle", "You  not final"]);
-    assert.match(visualizer.render(100).join(" "), /1 awaiting chat/);
+    assert.match(visualizer.render(100).join(" "), /1 unsaved turn\b/);
     pending = 0;
     assert.deepEqual(transcriptRows(visualizer), ["You  typed note", "You  not final"]);
-    assert.match(visualizer.render(100).join(" "), /saving to chat/);
+    assert.match(visualizer.render(100).join(" "), /transcript on/);
   });
 
   test("opens the inherited editor for printable input and keeps it hidden when empty", () => {
@@ -93,21 +93,35 @@ describe("Live visualizer", () => {
     assert.match(visualizer.render(80).join("\n"), /space resume/);
   });
 
-  test("shows delegated work alongside the current voice phase", () => {
-    const visualizer = createVisualizer();
+  test("distinguishes unsaved turns, running tasks and queued requests", () => {
+    const visualizer = createVisualizer(undefined, { pendingTurns: () => 7 });
     visualizer.setPhase("listening");
-    visualizer.setWorkStatus({ active: 1, queued: 2, failed: 0 });
+    visualizer.setWorkStatus({ active: 1, queued: 3, failed: 0 });
 
     assert.match(
-      visualizer.render(80).join("\n"),
-      /● listening · ⠋ working · 1 active · 2 queued/,
+      visualizer.render(120).at(-1)!,
+      /● listening · 7 unsaved turns · ⠋ 1 task running · 3 requests queued · space mute · esc end/,
     );
 
     visualizer.setPhase("speaking");
+    visualizer.setWorkStatus({ active: 2, queued: 1, failed: 1 });
     assert.match(
-      visualizer.render(80).join("\n"),
-      /» speaking · ⠋ working · 1 active · 2 queued/,
+      visualizer.render(120).at(-1)!,
+      /» speaking · 7 unsaved turns · ⠋ 2 tasks running · 1 request queued · 1 failed/,
     );
+  });
+
+  test("keeps whole footer labels and the voice phase on narrow terminals", () => {
+    const visualizer = createVisualizer(undefined, { pendingTurns: () => 7 });
+    visualizer.setPhase("muted");
+    visualizer.setWorkStatus({ active: 1, queued: 3, failed: 0 });
+
+    assert.match(visualizer.render(80).at(-1)!, /7 unsaved turns · ⠋ 1 task running · 3 requests queued/);
+    assert.match(visualizer.render(40).at(-1)!, /× muted · 7 unsaved turns · esc end ┘/);
+    assert.match(visualizer.render(20).at(-1)!, /× muted ─+┘/);
+    for (const width of [12, 20, 40, 80, 120]) {
+      assert.equal(visibleWidth(visualizer.render(width).at(-1)!), width);
+    }
   });
 
   test("shows when updates are waiting during a pause", () => {
